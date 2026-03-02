@@ -1,0 +1,430 @@
+/**
+ * Generic Web OS - Main Application Layout
+ *
+ * This component provides:
+ * - Authentication gate (login, onboarding, backend-down)
+ * - Global layout (header, footer, route outlet)
+ * - Theme and accent color management
+ * - Drag & drop zone
+ *
+ * Heavy UI sections are extracted into:
+ *   - AppHeader      → components/AppHeader.tsx
+ *   - GlobalOverlays → components/GlobalOverlays.tsx
+ *   - Keyboard shortcuts → hooks/useKeyboardShortcuts.ts
+ *
+ * State management is delegated to Zustand stores.
+ * Data fetching uses React Query hooks.
+ */
+
+import React, { useEffect, useRef, useCallback, Suspense, useState } from 'react';
+import { Outlet, useNavigate } from 'react-router-dom';
+import { useAuthStore, useProjectStore, useUIStore, useNotificationStore, useWorkspaceStore } from './stores';
+import { useProjects, queryKeys } from './services/queries';
+import { useQueryClient } from '@tanstack/react-query';
+import { apiFetch } from './services/api';
+
+// Extracted components
+import { AppHeader } from './components/AppHeader';
+import { GlobalOverlays } from './components/GlobalOverlays';
+import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts';
+import { useEmailNotifications } from './hooks/useEmailNotifications';
+import { usePortalNotifications } from './hooks/usePortalNotifications';
+import { useOAuthMonitor } from './hooks/useOAuthMonitor';
+
+// Lazy loaded components
+const FocusMode = React.lazy(() => import('./components/FocusMode').then(m => ({ default: m.FocusMode })));
+const TourGuide = React.lazy(() => import('./components/TourGuide').then(m => ({ default: m.TourGuide })));
+const Onboarding = React.lazy(() => import('./components/Onboarding'));
+
+import { AmbientPlayer } from './components/AmbientPlayer';
+import { GlobalSearch } from './components/GlobalSearch';
+import { UndoToastContainer } from './components/UndoToast';
+import { EmptyState } from './components/Shared';
+import { SplashScreen } from './components/SplashScreen';
+import { ToastItem } from './components/NotificationSystem';
+import { LoginScreen } from './components/LoginScreen';
+import { APP_BRAND, storageKey } from './config/branding';
+import { RUNTIME_FLAGS } from './config/runtime';
+import { getScopedStorage } from './utils/storage';
+import { resetDemoData } from './services/demoApi';
+import { DemoModePanel } from './components/DemoModePanel';
+
+import { AlertTriangle, UploadCloud } from 'lucide-react';
+
+declare const confetti: any;
+
+const LOADING_MESSAGES = [
+    "Préparation du café virtuel...",
+    "Alignement des pixels au millimètre...",
+    "Réveil de Franck (il a le sommeil lourd)...",
+    "Chargement de la créativité...",
+    "Vérification des stocks de paillettes...",
+    "Initialisation du Yacht Bar..."
+];
+
+// ============================================================================
+// Main App Layout Component
+// ============================================================================
+
+const App: React.FC = () => {
+    // === React Query ===
+    const queryClient = useQueryClient();
+    const { data: projects = [] } = useProjects();
+
+    // === Zustand Stores ===
+    const {
+        isAuthenticated, authChecked, isConfigured, isBackendDown, isLoading,
+        checkAuth, setIsConfigured, setIsBackendDown, setIsLoading
+    } = useAuthStore();
+
+    const { events } = useProjectStore();
+
+    const {
+        theme, accentColor,
+        showTour, setShowTour,
+        isFocusMode, setIsFocusMode,
+        isDraggingOver, setIsDraggingOver,
+        isTorchActive, isTransitioning,
+        setDroppedFiles, setShowFileDispatcher, setShowScrollTop,
+        ambientUrl, setAmbientUrl, isAmbientPlaying, setIsAmbientPlaying,
+        ambientVolume, setAmbientVolume,
+        setIsTourCompleted,
+    } = useUIStore();
+
+    const { toasts, removeToast, addNotification } = useNotificationStore();
+    const appNavigate = useNavigate();
+
+    // === Workspace / Branding ===
+    const { loadWorkspace } = useWorkspaceStore();
+
+    // === Local State ===
+    const [loadingText, setLoadingText] = useState(LOADING_MESSAGES[0]);
+    const [loadingMessage] = useState(LOADING_MESSAGES[0]);
+
+    // === Refs ===
+    const hasInitialized = useRef(false);
+
+    const getAiStatusUrl = () => {
+        const params = new URLSearchParams();
+        const mode = getScopedStorage('ai_mode');
+        const localModel = getScopedStorage('ai_local_model');
+        const fallback = getScopedStorage('ai_fallback_enabled');
+        if (mode) params.set('ai_mode', mode);
+        if (localModel) params.set('local_model', localModel);
+        if (fallback) params.set('fallback_enabled', fallback);
+        const qs = params.toString();
+        return `/api/v1/ai/check-status${qs ? `?${qs}` : ''}`;
+    };
+    const haloRef = useRef<HTMLDivElement>(null);
+
+    // === Keyboard Shortcuts ===
+    useKeyboardShortcuts();
+
+    // === Email Notifications (background polling) ===
+    useEmailNotifications();
+
+    // === Portal Notifications (background polling) ===
+    usePortalNotifications();
+
+    // === OAuth Monitor (auto-detect disconnection, notify) ===
+    useOAuthMonitor();
+
+    // ========================================================================
+    // Auth Check & Workspace Loading
+    // ========================================================================
+    useEffect(() => { checkAuth(); }, [checkAuth]);
+
+    useEffect(() => {
+        if (isAuthenticated) loadWorkspace();
+    }, [isAuthenticated, loadWorkspace]);
+
+    const handleAuthenticated = async (token: string) => {
+        sessionStorage.setItem(storageKey('token'), token);
+        useAuthStore.getState().checkAuth();
+        setIsLoading(true);
+        setLoadingText("Connexion réussie...");
+
+        setTimeout(async () => {
+            try {
+                const res = await apiFetch(getAiStatusUrl());
+                const data = await res.json();
+                setIsConfigured(data.configured);
+                setIsBackendDown(false);
+                if (data.configured) {
+                    loadWorkspace();
+                    await queryClient.refetchQueries({ queryKey: queryKeys.projects });
+                    setTimeout(() => setIsLoading(false), 2000);
+                } else {
+                    setIsLoading(false);
+                }
+            } catch {
+                setIsLoading(false);
+            }
+        }, 500);
+    };
+
+    // ========================================================================
+    // Loading Message Cycling
+    // ========================================================================
+    useEffect(() => {
+        if (!isLoading && !isTransitioning) return;
+        let i = 0;
+        const interval = setInterval(() => {
+            i = (i + 1) % LOADING_MESSAGES.length;
+            setLoadingText(LOADING_MESSAGES[i]);
+        }, 1500);
+        return () => clearInterval(interval);
+    }, [isLoading, isTransitioning]);
+
+    // ========================================================================
+    // Initial Status Check
+    // ========================================================================
+    const checkStatus = useCallback(async () => {
+        try {
+            const res = await apiFetch(getAiStatusUrl());
+            const data = await res.json();
+            const preferredMode = getScopedStorage('ai_mode');
+            const provider =
+                preferredMode === 'local' || preferredMode === 'hybrid' || preferredMode === 'cloud'
+                    ? preferredMode
+                    : data?.provider;
+            const modeLabel =
+                provider === 'local'
+                    ? 'Local (Ollama)'
+                    : provider === 'hybrid'
+                        ? 'Hybride (Local -> Cloud)'
+                        : 'Cloud (Gemini)';
+            setIsConfigured(data.configured);
+            setIsBackendDown(false);
+            if (data.configured) {
+                await queryClient.refetchQueries({ queryKey: queryKeys.projects });
+                if (isLoading) {
+                    setTimeout(() => {
+                        setIsLoading(false);
+                        setTimeout(() => {
+                            addNotification(`${APP_BRAND.assistantName} est en ligne`, `Mode IA actif: ${modeLabel}.`, 'ai');
+                        }, 800);
+                    }, 2500);
+                }
+            } else {
+                setIsLoading(false);
+            }
+        } catch {
+            setIsConfigured(false);
+            setIsBackendDown(true);
+            setIsLoading(false);
+        }
+    }, [isLoading, queryClient]);
+
+    useEffect(() => {
+        if (hasInitialized.current) return;
+        hasInitialized.current = true;
+        checkStatus();
+    }, [checkStatus]);
+
+    // ========================================================================
+    // Theme & Accent Effects
+    // ========================================================================
+    useEffect(() => {
+        const root = document.documentElement;
+        root.classList.remove('dark', 'unicorn');
+        if (theme === 'dark') root.classList.add('dark');
+        else if (theme === 'unicorn') root.classList.add('unicorn');
+    }, [theme]);
+
+    useEffect(() => {
+        document.documentElement.style.setProperty('--brand-color', accentColor);
+        if (theme === 'light') {
+            let bgGradient = 'linear-gradient(135deg, #FFE4D6 0%, #FFF8F5 50%, #FFF0F5 100%)';
+            if (accentColor === '#3B82F6') bgGradient = 'linear-gradient(135deg, #DBEAFE 0%, #EFF6FF 50%, #F0F9FF 100%)';
+            else if (accentColor === '#10B981') bgGradient = 'linear-gradient(135deg, #D1FAE5 0%, #ECFDF5 50%, #F0FDF4 100%)';
+            else if (accentColor === '#8B5CF6') bgGradient = 'linear-gradient(135deg, #EDE9FE 0%, #F5F3FF 50%, #FAF5FF 100%)';
+            document.body.style.backgroundImage = bgGradient;
+        } else {
+            document.body.style.backgroundImage = '';
+        }
+    }, [accentColor, theme]);
+
+    // ========================================================================
+    // Global Effects
+    // ========================================================================
+
+    // Scroll-to-top visibility
+    useEffect(() => {
+        const onScroll = () => setShowScrollTop(window.scrollY > 300);
+        window.addEventListener('scroll', onScroll);
+        return () => window.removeEventListener('scroll', onScroll);
+    }, []);
+
+    // Halo movement (dark theme torch)
+    useEffect(() => {
+        if (!isTorchActive || theme !== 'dark') return;
+        const handleMouseMove = (e: MouseEvent) => {
+            if (haloRef.current) {
+                haloRef.current.style.setProperty('--mouse-x', `${e.clientX}px`);
+                haloRef.current.style.setProperty('--mouse-y', `${e.clientY}px`);
+            }
+        };
+        window.addEventListener('mousemove', handleMouseMove);
+        return () => window.removeEventListener('mousemove', handleMouseMove);
+    }, [isTorchActive, theme]);
+
+    // Tour handler
+    const handleTourComplete = () => {
+        setIsTourCompleted(true);
+        setShowTour(false);
+        confetti({ particleCount: 100, spread: 70, origin: { y: 0.6 } });
+    };
+
+    // Drag & Drop — only react to external file drops, not internal drags (Kanban etc.)
+    const dragCounterRef = useRef(0);
+
+    const hasFiles = (e: React.DragEvent) => e.dataTransfer.types.includes('Files');
+
+    const handleDragEnter = (e: React.DragEvent) => {
+        e.preventDefault();
+        if (!hasFiles(e)) return;           // ignore Kanban / internal drags
+        dragCounterRef.current += 1;
+        if (dragCounterRef.current === 1) setIsDraggingOver(true);
+    };
+    const handleDragOver = (e: React.DragEvent) => {
+        e.preventDefault();                  // required for drop to work
+    };
+    const handleDragLeave = (e: React.DragEvent) => {
+        e.preventDefault();
+        if (!hasFiles(e)) return;
+        dragCounterRef.current -= 1;
+        if (dragCounterRef.current <= 0) {
+            dragCounterRef.current = 0;
+            setIsDraggingOver(false);
+        }
+    };
+    const handleDrop = (e: React.DragEvent) => {
+        e.preventDefault();
+        dragCounterRef.current = 0;
+        setIsDraggingOver(false);
+        const files = Array.from(e.dataTransfer.files);
+        if (files.length > 0) { setDroppedFiles(files); setShowFileDispatcher(true); }
+    };
+
+    // ========================================================================
+    // Authentication Gate
+    // ========================================================================
+    if (!RUNTIME_FLAGS.demoMode && authChecked && !isAuthenticated) {
+        return (
+            <Suspense fallback={<SplashScreen visible={true} loadingText="Chargement..." />}>
+                <LoginScreen onAuthenticated={handleAuthenticated} />
+            </Suspense>
+        );
+    }
+
+    if (!RUNTIME_FLAGS.demoMode && isConfigured === false) {
+        return (
+            <Suspense fallback={<SplashScreen visible={true} loadingText="Chargement de l'interface..." />}>
+                <Onboarding onSetupComplete={() => setIsConfigured(true)} />
+            </Suspense>
+        );
+    }
+
+    if (!RUNTIME_FLAGS.demoMode && isBackendDown) {
+        return (
+            <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#0B0F19]">
+                <EmptyState
+                    title="Serveur Franck Indisponible"
+                    message="Impossible de joindre le cerveau de Franck. Vérifie que le terminal tourne."
+                    icon={AlertTriangle}
+                    actionLabel="Réessayer la connexion"
+                    onAction={checkStatus}
+                />
+            </div>
+        );
+    }
+
+    // ========================================================================
+    // Main Render
+    // ========================================================================
+    return (
+        <Suspense fallback={<SplashScreen visible={true} loadingText="Chargement des modules..." />}>
+        <div
+            className={`min-h-screen p-4 md:p-8 transition-colors duration-500 animate-in fade-in duration-1000 ${isDraggingOver ? 'ring-4 ring-emerald-500 ring-inset' : ''}`}
+            onDragEnter={handleDragEnter}
+            onDragOver={handleDragOver}
+            onDragLeave={handleDragLeave}
+            onDrop={handleDrop}
+        >
+            <TourGuide isOpen={showTour} onClose={() => setShowTour(false)} onComplete={handleTourComplete} />
+
+            {isFocusMode && (
+                <FocusMode
+                    onExit={() => setIsFocusMode(false)}
+                    ambientUrl={ambientUrl}
+                    isAmbientPlaying={isAmbientPlaying}
+                    ambientVolume={ambientVolume}
+                    onSetAmbientUrl={setAmbientUrl}
+                    onToggleAmbient={setIsAmbientPlaying}
+                    onSetVolume={setAmbientVolume}
+                />
+            )}
+
+            <SplashScreen visible={isLoading || isTransitioning} loadingText={isTransitioning ? loadingMessage : loadingText} />
+            <AmbientPlayer url={ambientUrl} isPlaying={isAmbientPlaying} volume={ambientVolume} />
+
+            {/* Halo Glow */}
+            {isTorchActive && theme === 'dark' && (
+                <div
+                    ref={haloRef}
+                    className="fixed w-[400px] h-[400px] pointer-events-none z-[5] rounded-full mix-blend-screen opacity-80 transition-opacity duration-300"
+                    style={{ left: 'var(--mouse-x)', top: 'var(--mouse-y)', transform: 'translate(-50%, -50%)', background: 'radial-gradient(circle, rgba(255,255,255,0.15) 0%, rgba(255,255,255,0.05) 30%, transparent 70%)', boxShadow: '0 0 60px 30px rgba(255,255,255,0.05)' }}
+                />
+            )}
+
+            {/* Toast Container */}
+            <div 
+                className="fixed top-20 md:top-24 right-2 md:right-8 left-2 md:left-auto z-[60] flex flex-col gap-3 w-auto md:w-full md:max-w-sm pointer-events-none"
+                aria-live="polite"
+                aria-atomic="true"
+            >
+                {toasts.map(t => <ToastItem key={t.id} notification={t} onClose={removeToast} onNavigate={(link) => appNavigate(link)} />)}
+            </div>
+
+            {/* Header */}
+            <AppHeader
+                isConfigured={isConfigured}
+                isBackendDown={isBackendDown}
+                onReconnect={() => { setIsLoading(true); checkStatus(); }}
+            />
+
+            {/* Main Content - Route Outlet */}
+            <main className="max-w-[1400px] mx-auto px-3 md:px-6 pb-20 relative z-10">
+                {RUNTIME_FLAGS.demoMode && (
+                    <DemoModePanel
+                        onReset={() => {
+                            resetDemoData();
+                            window.location.reload();
+                        }}
+                    />
+                )}
+                <Outlet />
+            </main>
+
+            {/* Footer */}
+            <footer className="max-w-7xl mx-auto mt-20 text-center text-xs text-slate-400 font-serif flex items-center justify-center gap-1 opacity-50 hover:opacity-100 transition-opacity pb-8 relative z-10">
+                <span>Built with</span>
+                <span className="text-red-400">♥</span>
+                <span>by JV Automation - Demo Edition</span>
+            </footer>
+
+            {/* Global Overlays */}
+            <GlobalOverlays projects={projects} events={events} />
+
+            {/* Global Search (Cmd+K) */}
+            <GlobalSearch />
+
+            {/* Undo Toasts */}
+            <UndoToastContainer />
+        </div>
+        </Suspense>
+    );
+};
+
+export default App;
